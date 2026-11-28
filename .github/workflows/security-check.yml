@@ -1,0 +1,339 @@
+# Tämän tiedoston avulla voi suorittaa tietoturvaskannauksia GitHub Actionsissa
+# Tallenna tiedosto polkuun: .github/workflows/security-check.yml
+#
+# Skannaukset:
+#   1. Salaisuuksien vuotojen tarkistus (Gitleaks)
+#     - Skannaa koko git-historian salaisuuksien varalta
+#     - Valittaa salaisuuksista niin kauan ennen kuin ne on poistettu git historiasta
+#     - Workflow epäonnistuu, jos yksikin salaisuus löytyy git historiasta
+#   2. Riippuvuuksien ja konfiguraation haavoittuvuudet (Trivy)
+#     - Skannaa projektin riippuvuudet ja konfiguraatiot haavoittuvuuksien varalta
+#     - Trivy luokittelee haavoittuvuudet vakavuuden mukaan; LOW, MEDIUM, HIGH, CRITICAL
+#     - Raportoi löydökset ja epäonnistuu, jos vakavuus ylittää asetetun kynnyksen, joka asetettu "HIGH,CRITICAL"
+#     - Workflow siis epäonnistuu, jos yksikin HIGH- tai CRITICAL-tason haavoittuvuus löytyy, mutta ei MEDIUM- tai LOW-tason löydöksistä
+#   3. Koodin staattinen analyysi (SpotBugs + FindSecBugs)
+#     - Skannaa projektin koodin staattisen analyysin avulla
+#     - SpotBugs löytää yleisiä ohjelmointivirheitä ja mahdollisia bugeja
+#     - FindSecBugs laajentaa SpotBugsin kykyä löytää tietoturvaan liittyviä ongelmia
+#     - Skannaus on rajattu "Security" -luokan löydöksiin, jotta koodin laatu ei aiheuta turhia hälytyksiä
+#     - Workflow epäonnistuu, jos yksikin "Medium" tai korkeamman tason ongelma löytyy
+#
+# Huomioitavaa:
+#   - Jokainen näistä kolmesta tarkistuksesta tuottaa raportin .md muotoisena ja SARIF-muotoisena
+#   - Ihmisluettava .md-raportti näkyy myös suoraan ajon Summary-sivulla (job summary)
+#   - Tiedostot voi ladata GitHubista:
+#       1. Mene repositoryn "Actions"-välilehdelle
+#       2. Valitse vasemmalta "Security check" -workflow ja suorita se ("Run workflow") tai avaa jo suoritettu ajo
+#       3. Avaa ajo, jolloin "Summary"-sivu aukeaa
+#       4. Sivun alaosasta löytyy "Artifacts"-osio, jossa on kolme raporttia
+#          (gitleaks-report, trivy-report, spotbugs-report)
+#       5. Klikkaa artifactin nimeä ladataksesi raportit
+
+name: Security check
+
+run-name: Security check #${{ github.run_number }}
+
+# Vastaa Azuren "trigger: none" -asetusta: ajetaan vain käsin
+on:
+  workflow_dispatch:
+    inputs:
+      failOnFindings:
+        description: 'Fail the run when scanners report findings above the threshold'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  MVN_OPTIONS: '-B -ntp'
+  TRIVY_VERSION: '0.76.2'
+  GITLEAKS_VERSION: '8.30.1'
+  SPOTBUGS_PLUGIN_VERSION: '4.10.5.0'
+  FINDSECBUGS_VERSION: '1.14.0'
+  SEVERITY_THRESHOLD: 'HIGH,CRITICAL'
+  FAIL_ON_FINDINGS: ${{ inputs.failOnFindings }}
+
+jobs:
+
+  # 1. Salaisuuksien vuotojen tarkistus koko git-historiasta
+  secret-scan:
+    name: Secret scanning (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set report directory
+        run: echo "REPORT_DIR=$RUNNER_TEMP/security-reports" >> "$GITHUB_ENV"
+
+      - name: Install Gitleaks
+        run: |
+          set -euo pipefail
+          curl -sSfL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo install gitleaks /usr/local/bin/gitleaks
+          rm -f gitleaks gitleaks.tar.gz
+          gitleaks version
+
+      - name: Gitleaks scan (full history)
+        run: |
+          set -uo pipefail
+          mkdir -p "$REPORT_DIR"
+          rc=0
+          gitleaks git . \
+            --redact \
+            --verbose \
+            --exit-code 1 \
+            --report-format sarif \
+            --report-path "$REPORT_DIR/gitleaks.sarif" || rc=$?
+
+          # Ihmisluettava raportti muodostetaan SARIF-tuloksesta, jotta historiaa ei tarvitse skannata kahdesti
+          report="$REPORT_DIR/gitleaks-findings.md"
+          if [ -f "$REPORT_DIR/gitleaks.sarif" ]; then
+            jq -r '
+              [.runs[]?.results[]?] as $results
+              | "# Gitleaks findings",
+                "",
+                "Total findings: \($results | length)",
+                "",
+                ($results | to_entries[] | .key as $i | .value as $f
+                  | ($f.locations[0].physicalLocation) as $loc
+                  | ($f.partialFingerprints // {}) as $meta
+                  | "## \($i + 1). \($f.ruleId)",
+                    "",
+                    "- **File:** `\($loc.artifactLocation.uri // "-")`",
+                    "- **Line:** \($loc.region.startLine // "-")",
+                    "- **Commit:** `\($meta.commitSha // "-")`",
+                    "- **Author:** \($meta.author // "-") (\($meta.email // "-"))",
+                    "- **Date:** \($meta.date // "-")",
+                    "- **Commit message:** \(($meta.commitMessage // "-") | gsub("[\r\n]+"; " "))",
+                    "- **Description:** \($f.message.text // "-")",
+                    "")
+            ' "$REPORT_DIR/gitleaks.sarif" > "$report"
+          else
+            printf '# Gitleaks findings\n\nGitleaks did not produce a report (exit code %s).\n' "$rc" > "$report"
+          fi
+          cat "$report"
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$rc" -ne 0 ] && [ "$FAIL_ON_FINDINGS" = "true" ]; then
+            echo "::error title=Gitleaks::Gitleaks found potential secrets. See gitleaks-findings.md."
+            exit "$rc"
+          fi
+
+      - name: Publish Gitleaks report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-report
+          path: ${{ env.REPORT_DIR }}
+          if-no-files-found: warn
+
+  # 2. Riippuvuuksien ja konfiguraation haavoittuvuudet (SCA)
+  dependency-scan:
+    name: Dependency scanning (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set report directory
+        run: echo "REPORT_DIR=$RUNNER_TEMP/security-reports" >> "$GITHUB_ENV"
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Resolve dependencies
+        run: |
+          chmod +x mvnw
+          ./mvnw $MVN_OPTIONS dependency:resolve
+
+      - name: Install Trivy
+        run: |
+          set -euo pipefail
+          wget -q "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.deb"
+          sudo dpkg -i "trivy_${TRIVY_VERSION}_Linux-64bit.deb"
+          rm -f "trivy_${TRIVY_VERSION}_Linux-64bit.deb"
+          trivy --version
+
+      - name: Trivy filesystem scan
+        run: |
+          set -uo pipefail
+          mkdir -p "$REPORT_DIR"
+          common_args=(--scanners vuln,misconfig --skip-dirs target --skip-dirs node_modules --no-progress)
+
+          # Raportit artefakteiksi kaikista vakavuustasoista
+          trivy fs "${common_args[@]}" --format json  --output "$REPORT_DIR/trivy.json"  .
+          trivy fs "${common_args[@]}" --format sarif --output "$REPORT_DIR/trivy.sarif" .
+
+          # Portti: korjattavissa olevat löydökset valitulla vakavuustasolla
+          rc=0
+          trivy fs "${common_args[@]}" --severity "$SEVERITY_THRESHOLD" --ignore-unfixed --exit-code 1 . || rc=$?
+
+          # Ihmisluettava raportti muodostetaan JSON-tuloksesta, jotta skannausta ei tarvitse ajaa uudelleen
+          report="$REPORT_DIR/trivy-findings.md"
+          if [ -f "$REPORT_DIR/trivy.json" ]; then
+            jq -r --arg threshold "$SEVERITY_THRESHOLD" '
+              def sevorder: {"CRITICAL":0,"HIGH":1,"MEDIUM":2,"LOW":3,"UNKNOWN":4}[.] // 5;
+              def cell: (. // "-") | tostring | gsub("[\r\n]+"; " ") | gsub("\\|"; "\\|");
+              def link(id; url): if (url // "") == "" then (id | cell) else "[\(id | cell)](\(url))" end;
+              [.Results[]? | .Target as $t | .Vulnerabilities[]? | . + {Target: $t}] as $vulns
+              | [.Results[]? | .Target as $t | .Misconfigurations[]? | select(.Status != "PASS") | . + {Target: $t}] as $misconfs
+              | ([$vulns[], $misconfs[]] | group_by(.Severity) | map({key: .[0].Severity, value: length}) | from_entries) as $counts
+              | "# Trivy findings",
+                "",
+                "Pipeline gate: fixable findings with severity \($threshold). This report lists all severities.",
+                "",
+                "| Severity | Count |",
+                "|---|---|",
+                (["CRITICAL","HIGH","MEDIUM","LOW","UNKNOWN"][] as $s | "| \($s) | \($counts[$s] // 0) |"),
+                "",
+                "## Vulnerabilities (\($vulns | length))",
+                "",
+                (if ($vulns | length) == 0 then "No vulnerabilities found."
+                 else
+                   "| Severity | ID | Package | Installed | Fixed in | Target | Title |",
+                   "|---|---|---|---|---|---|---|",
+                   ($vulns | sort_by((.Severity | sevorder), .PkgName, .VulnerabilityID)[]
+                     | "| \(.Severity | cell) | \(link(.VulnerabilityID; .PrimaryURL)) | \(.PkgName | cell) | \(.InstalledVersion | cell) | \(.FixedVersion | cell) | \(.Target | cell) | \(.Title | cell) |")
+                 end),
+                "",
+                "## Misconfigurations (\($misconfs | length))",
+                "",
+                (if ($misconfs | length) == 0 then "No misconfigurations found."
+                 else
+                   "| Severity | ID | Target | Line | Title | Resolution |",
+                   "|---|---|---|---|---|---|",
+                   ($misconfs | sort_by((.Severity | sevorder), .Target, .ID)[]
+                     | "| \(.Severity | cell) | \(link(.AVDID // .ID; .PrimaryURL)) | \(.Target | cell) | \(.CauseMetadata.StartLine | cell) | \(.Title | cell) | \(.Resolution | cell) |")
+                 end),
+                ""
+            ' "$REPORT_DIR/trivy.json" > "$report"
+          else
+            printf '# Trivy findings\n\nTrivy did not produce a JSON report.\n' > "$report"
+          fi
+          cat "$report"
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$rc" -ne 0 ] && [ "$FAIL_ON_FINDINGS" = "true" ]; then
+            echo "::error title=Trivy::Trivy found $SEVERITY_THRESHOLD vulnerabilities or misconfigurations. See trivy-findings.md."
+            exit "$rc"
+          fi
+
+      - name: Publish Trivy report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report
+          path: ${{ env.REPORT_DIR }}
+          if-no-files-found: warn
+
+  # 3. Staattinen tietoturva-analyysi (SAST)
+  static-analysis:
+    name: Static analysis (SpotBugs + FindSecBugs)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set report directory
+        run: echo "REPORT_DIR=$RUNNER_TEMP/security-reports" >> "$GITHUB_ENV"
+
+      # setup-java hoitaa myös Mavenin välimuistin (korvaa Azuren Cache@2-tehtävän)
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: maven
+
+      - name: Compile and fetch FindSecBugs
+        run: |
+          set -euo pipefail
+          chmod +x mvnw
+          ./mvnw $MVN_OPTIONS -DskipTests compile
+          ./mvnw $MVN_OPTIONS org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+            -Dartifact=com.h3xstream.findsecbugs:findsecbugs-plugin:${FINDSECBUGS_VERSION} \
+            -DoutputDirectory=target/spotbugs-plugins \
+            -Dmdep.stripVersion=true
+
+      - name: Run SpotBugs + FindSecBugs
+        run: |
+          set -uo pipefail
+          mkdir -p "$REPORT_DIR"
+          # Rajataan tarkistus SECURITY-kategoriaan, jotta yleiset laatuhavainnot eivät kaada tietoturvaporttia
+          cat > target/spotbugs-security-include.xml <<'XML'
+          <FindBugsFilter>
+            <Match>
+              <Bug category="SECURITY"/>
+            </Match>
+          </FindBugsFilter>
+          XML
+          rc=0
+          ./mvnw $MVN_OPTIONS com.github.spotbugs:spotbugs-maven-plugin:${SPOTBUGS_PLUGIN_VERSION}:check \
+            -Dspotbugs.pluginList=target/spotbugs-plugins/findsecbugs-plugin.jar \
+            -Dspotbugs.includeFilterFile=target/spotbugs-security-include.xml \
+            -Dspotbugs.effort=Max \
+            -Dspotbugs.threshold=Medium \
+            -Dspotbugs.xmlOutput=true \
+            -Dspotbugs.sarifOutput=true \
+            -Dspotbugs.failOnError=$FAIL_ON_FINDINGS || rc=$?
+          cp target/spotbugsXml.xml target/spotbugsSarif.json "$REPORT_DIR/" 2>/dev/null || true
+
+          # Ihmisluettava raportti muodostetaan SARIF-tuloksesta, jotta analyysiä ei tarvitse ajaa uudelleen
+          report="$REPORT_DIR/spotbugs-findings.md"
+          if [ -f "$REPORT_DIR/spotbugsSarif.json" ]; then
+            jq -r '
+              def levelorder: {"error":0,"warning":1,"note":2}[.] // 3;
+              def cell: (. // "-") | tostring | gsub("[\r\n]+"; " ") | gsub("\\|"; "\\|");
+              .runs[0] as $run
+              | ($run.tool.driver.rules // [] | map({key: .id, value: (.helpUri // "")}) | from_entries) as $ruleUris
+              | [$run.results[]?] as $results
+              | ([$results[] | (.level // "warning")] | group_by(.) | map({key: .[0], value: length}) | from_entries) as $counts
+              | "# SpotBugs + FindSecBugs findings",
+                "",
+                "Pipeline gate: SECURITY category, threshold Medium. This report lists all reported findings.",
+                "",
+                "| Level | Count |",
+                "|---|---|",
+                (["error","warning","note"][] as $l | "| \($l) | \($counts[$l] // 0) |"),
+                "",
+                "## Findings (\($results | length))",
+                "",
+                (if ($results | length) == 0 then "No security findings."
+                 else
+                   "| Level | Rule | File | Line | Message |",
+                   "|---|---|---|---|---|",
+                   ($results | sort_by(((.level // "warning") | levelorder), .ruleId)[]
+                     | (.locations[0].physicalLocation) as $loc
+                     | ($ruleUris[.ruleId] // "") as $uri
+                     | "| \((.level // "warning") | cell) | \(if $uri == "" then (.ruleId | cell) else "[\(.ruleId | cell)](\($uri))" end) | \($loc.artifactLocation.uri // "-" | cell) | \($loc.region.startLine // "-" | cell) | \(.message.text | cell) |")
+                 end),
+                ""
+            ' "$REPORT_DIR/spotbugsSarif.json" > "$report"
+          else
+            printf '# SpotBugs + FindSecBugs findings\n\nSpotBugs did not produce a SARIF report (exit code %s).\n' "$rc" > "$report"
+          fi
+          cat "$report"
+          cat "$report" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$rc" -ne 0 ] && [ "$FAIL_ON_FINDINGS" = "true" ]; then
+            echo "::error title=SpotBugs::SpotBugs + FindSecBugs found security issues. See spotbugs-findings.md."
+            exit "$rc"
+          fi
+
+      - name: Publish SpotBugs report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: spotbugs-report
+          path: ${{ env.REPORT_DIR }}
+          if-no-files-found: warn
