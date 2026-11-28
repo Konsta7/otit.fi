@@ -1,5 +1,6 @@
 # Tämän tiedoston avulla voi suorittaa tietoturvaskannauksia GitHub Actionsissa
 # Tallenna tiedosto polkuun: .github/workflows/security-check.yml
+# (Hugo-sivusto, ei Javaa: Maven/SpotBugs on korvattu Semgrepillä)
 #
 # Skannaukset:
 #   1. Salaisuuksien vuotojen tarkistus (Gitleaks)
@@ -7,26 +8,25 @@
 #     - Valittaa salaisuuksista niin kauan ennen kuin ne on poistettu git historiasta
 #     - Workflow epäonnistuu, jos yksikin salaisuus löytyy git historiasta
 #   2. Riippuvuuksien ja konfiguraation haavoittuvuudet (Trivy)
-#     - Skannaa projektin riippuvuudet ja konfiguraatiot haavoittuvuuksien varalta
+#     - Skannaa projektin riippuvuudet ja konfiguraatiot (esim. compose.yaml) haavoittuvuuksien varalta
 #     - Trivy luokittelee haavoittuvuudet vakavuuden mukaan; LOW, MEDIUM, HIGH, CRITICAL
 #     - Raportoi löydökset ja epäonnistuu, jos vakavuus ylittää asetetun kynnyksen, joka asetettu "HIGH,CRITICAL"
 #     - Workflow siis epäonnistuu, jos yksikin HIGH- tai CRITICAL-tason haavoittuvuus löytyy, mutta ei MEDIUM- tai LOW-tason löydöksistä
-#   3. Koodin staattinen analyysi (SpotBugs + FindSecBugs)
-#     - Skannaa projektin koodin staattisen analyysin avulla
-#     - SpotBugs löytää yleisiä ohjelmointivirheitä ja mahdollisia bugeja
-#     - FindSecBugs laajentaa SpotBugsin kykyä löytää tietoturvaan liittyviä ongelmia
-#     - Skannaus on rajattu "Security" -luokan löydöksiin, jotta koodin laatu ei aiheuta turhia hälytyksiä
-#     - Workflow epäonnistuu, jos yksikin "Medium" tai korkeamman tason ongelma löytyy
+#   3. Koodin staattinen analyysi (Semgrep)
+#     - Skannaa projektin koodin (Python-webhook-skripti, teeman JavaScript, YAML jne.) staattisen analyysin avulla
+#     - Käytössä Semgrepin tietoturvasäännöt (p/security-audit), jotta koodin laatu ei aiheuta turhia hälytyksiä
+#     - Workflow epäonnistuu, jos yksikin WARNING (vastaa "Medium") tai ERROR (vastaa "High") -tason löydös löytyy
 #
 # Huomioitavaa:
 #   - Jokainen näistä kolmesta tarkistuksesta tuottaa raportin .md muotoisena ja SARIF-muotoisena
 #   - Ihmisluettava .md-raportti näkyy myös suoraan ajon Summary-sivulla (job summary)
+#   - Workflow'n täytyy olla repositoryn oletushaarassa (master), jotta "Run workflow" -painike näkyy
 #   - Tiedostot voi ladata GitHubista:
 #       1. Mene repositoryn "Actions"-välilehdelle
 #       2. Valitse vasemmalta "Security check" -workflow ja suorita se ("Run workflow") tai avaa jo suoritettu ajo
 #       3. Avaa ajo, jolloin "Summary"-sivu aukeaa
 #       4. Sivun alaosasta löytyy "Artifacts"-osio, jossa on kolme raporttia
-#          (gitleaks-report, trivy-report, spotbugs-report)
+#          (gitleaks-report, trivy-report, semgrep-report)
 #       5. Klikkaa artifactin nimeä ladataksesi raportit
 
 name: Security check
@@ -46,11 +46,10 @@ permissions:
   contents: read
 
 env:
-  MVN_OPTIONS: '-B -ntp'
   TRIVY_VERSION: '0.76.2'
   GITLEAKS_VERSION: '8.30.1'
-  SPOTBUGS_PLUGIN_VERSION: '4.10.5.0'
-  FINDSECBUGS_VERSION: '1.14.0'
+  SEMGREP_VERSION: '1.100.0'
+  SEMGREP_CONFIG: 'p/security-audit'
   SEVERITY_THRESHOLD: 'HIGH,CRITICAL'
   FAIL_ON_FINDINGS: ${{ inputs.failOnFindings }}
 
@@ -144,18 +143,6 @@ jobs:
       - name: Set report directory
         run: echo "REPORT_DIR=$RUNNER_TEMP/security-reports" >> "$GITHUB_ENV"
 
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '21'
-          cache: maven
-
-      - name: Resolve dependencies
-        run: |
-          chmod +x mvnw
-          ./mvnw $MVN_OPTIONS dependency:resolve
-
       - name: Install Trivy
         run: |
           set -euo pipefail
@@ -168,7 +155,8 @@ jobs:
         run: |
           set -uo pipefail
           mkdir -p "$REPORT_DIR"
-          common_args=(--scanners vuln,misconfig --skip-dirs target --skip-dirs node_modules --no-progress)
+          # public ja resources ovat Hugon generoimia hakemistoja, ei lähdekoodia
+          common_args=(--scanners vuln,misconfig --skip-dirs node_modules --skip-dirs public --skip-dirs resources --no-progress)
 
           # Raportit artefakteiksi kaikista vakavuustasoista
           trivy fs "${common_args[@]}" --format json  --output "$REPORT_DIR/trivy.json"  .
@@ -238,7 +226,7 @@ jobs:
 
   # 3. Staattinen tietoturva-analyysi (SAST)
   static-analysis:
-    name: Static analysis (SpotBugs + FindSecBugs)
+    name: Static analysis (Semgrep)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -247,50 +235,37 @@ jobs:
       - name: Set report directory
         run: echo "REPORT_DIR=$RUNNER_TEMP/security-reports" >> "$GITHUB_ENV"
 
-      # setup-java hoitaa myös Mavenin välimuistin (korvaa Azuren Cache@2-tehtävän)
-      - name: Set up JDK 21
-        uses: actions/setup-java@v4
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
-          distribution: temurin
-          java-version: '21'
-          cache: maven
+          python-version: '3.12'
 
-      - name: Compile and fetch FindSecBugs
+      - name: Install Semgrep
         run: |
           set -euo pipefail
-          chmod +x mvnw
-          ./mvnw $MVN_OPTIONS -DskipTests compile
-          ./mvnw $MVN_OPTIONS org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
-            -Dartifact=com.h3xstream.findsecbugs:findsecbugs-plugin:${FINDSECBUGS_VERSION} \
-            -DoutputDirectory=target/spotbugs-plugins \
-            -Dmdep.stripVersion=true
+          pip install "semgrep==${SEMGREP_VERSION}"
+          semgrep --version
 
-      - name: Run SpotBugs + FindSecBugs
+      - name: Run Semgrep
         run: |
           set -uo pipefail
           mkdir -p "$REPORT_DIR"
-          # Rajataan tarkistus SECURITY-kategoriaan, jotta yleiset laatuhavainnot eivät kaada tietoturvaporttia
-          cat > target/spotbugs-security-include.xml <<'XML'
-          <FindBugsFilter>
-            <Match>
-              <Bug category="SECURITY"/>
-            </Match>
-          </FindBugsFilter>
-          XML
+
+          # Rajataan tarkistus tietoturvasääntöihin ja WARNING-tasoon tai korkeampaan (vastaa SpotBugsin "Medium"-kynnystä).
+          # --error: palauttaa exit-koodin 1, jos löydöksiä on.
           rc=0
-          ./mvnw $MVN_OPTIONS com.github.spotbugs:spotbugs-maven-plugin:${SPOTBUGS_PLUGIN_VERSION}:check \
-            -Dspotbugs.pluginList=target/spotbugs-plugins/findsecbugs-plugin.jar \
-            -Dspotbugs.includeFilterFile=target/spotbugs-security-include.xml \
-            -Dspotbugs.effort=Max \
-            -Dspotbugs.threshold=Medium \
-            -Dspotbugs.xmlOutput=true \
-            -Dspotbugs.sarifOutput=true \
-            -Dspotbugs.failOnError=$FAIL_ON_FINDINGS || rc=$?
-          cp target/spotbugsXml.xml target/spotbugsSarif.json "$REPORT_DIR/" 2>/dev/null || true
+          semgrep scan \
+            --config "$SEMGREP_CONFIG" \
+            --severity WARNING --severity ERROR \
+            --exclude public --exclude resources --exclude node_modules --exclude '*.min.js' \
+            --metrics off \
+            --error \
+            --sarif-output "$REPORT_DIR/semgrep.sarif" \
+            . || rc=$?
 
           # Ihmisluettava raportti muodostetaan SARIF-tuloksesta, jotta analyysiä ei tarvitse ajaa uudelleen
-          report="$REPORT_DIR/spotbugs-findings.md"
-          if [ -f "$REPORT_DIR/spotbugsSarif.json" ]; then
+          report="$REPORT_DIR/semgrep-findings.md"
+          if [ -f "$REPORT_DIR/semgrep.sarif" ]; then
             jq -r '
               def levelorder: {"error":0,"warning":1,"note":2}[.] // 3;
               def cell: (. // "-") | tostring | gsub("[\r\n]+"; " ") | gsub("\\|"; "\\|");
@@ -298,9 +273,9 @@ jobs:
               | ($run.tool.driver.rules // [] | map({key: .id, value: (.helpUri // "")}) | from_entries) as $ruleUris
               | [$run.results[]?] as $results
               | ([$results[] | (.level // "warning")] | group_by(.) | map({key: .[0], value: length}) | from_entries) as $counts
-              | "# SpotBugs + FindSecBugs findings",
+              | "# Semgrep findings",
                 "",
-                "Pipeline gate: SECURITY category, threshold Medium. This report lists all reported findings.",
+                "Pipeline gate: ruleset security-audit, severity WARNING or higher. This report lists all reported findings.",
                 "",
                 "| Level | Count |",
                 "|---|---|",
@@ -318,22 +293,22 @@ jobs:
                      | "| \((.level // "warning") | cell) | \(if $uri == "" then (.ruleId | cell) else "[\(.ruleId | cell)](\($uri))" end) | \($loc.artifactLocation.uri // "-" | cell) | \($loc.region.startLine // "-" | cell) | \(.message.text | cell) |")
                  end),
                 ""
-            ' "$REPORT_DIR/spotbugsSarif.json" > "$report"
+            ' "$REPORT_DIR/semgrep.sarif" > "$report"
           else
-            printf '# SpotBugs + FindSecBugs findings\n\nSpotBugs did not produce a SARIF report (exit code %s).\n' "$rc" > "$report"
+            printf '# Semgrep findings\n\nSemgrep did not produce a SARIF report (exit code %s).\n' "$rc" > "$report"
           fi
           cat "$report"
           cat "$report" >> "$GITHUB_STEP_SUMMARY"
 
           if [ "$rc" -ne 0 ] && [ "$FAIL_ON_FINDINGS" = "true" ]; then
-            echo "::error title=SpotBugs::SpotBugs + FindSecBugs found security issues. See spotbugs-findings.md."
+            echo "::error title=Semgrep::Semgrep found security issues. See semgrep-findings.md."
             exit "$rc"
           fi
 
-      - name: Publish SpotBugs report
+      - name: Publish Semgrep report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: spotbugs-report
+          name: semgrep-report
           path: ${{ env.REPORT_DIR }}
           if-no-files-found: warn
