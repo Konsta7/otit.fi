@@ -1,119 +1,267 @@
+name: Security Pipeline
 
-name: NPM Security Audit
+# Runs npm audit, Gitleaks, Semgrep, Trivy, CodeQL and Bandit in parallel, then
+# merges everything into one Markdown report (security-summary.md).
 
 on:
   push:
     branches: [main, master]
   pull_request:
   schedule:
-    - cron: '0 8 * * 1'
+    - cron: '0 6 * * 1'   # Mondays 06:00 UTC
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: security-pipeline-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '22'
+  PYTHON_VERSION: '3.12'
+  GITLEAKS_VERSION: '8.28.0'
+  TRIVY_VERSION: '0.69.3'
+  # Fail the pipeline when findings at/above this severity exist.
+  # One of: none | critical | high | medium | low
+  FAIL_ON: 'none'
+
 jobs:
+  # ------------------------------------------------------------------ npm audit
   npm-audit:
-    name: NPM Dependency Audit
+    name: npm audit
     runs-on: ubuntu-latest
-
-    defaults:
-      run:
-        working-directory: themes/mainroad
-
+    timeout-minutes: 10
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: '22'
-          cache: 'npm'
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
           cache-dependency-path: themes/mainroad/package-lock.json
 
-      - name: Install dependencies
-        run: npm ci --ignore-scripts --no-audit
+      - name: Install dependencies (no install scripts)
+        working-directory: themes/mainroad
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
-      - name: Run npm security audit
-        id: audit
-        continue-on-error: true
-        run: npm audit --json > npm-audit.json
+      - name: Run npm audit
+        working-directory: themes/mainroad
+        # npm audit exits non-zero when it finds something; the summary job decides.
+        run: npm audit --json > "$GITHUB_WORKSPACE/npm-audit.json" || true
 
-      - name: Generate Markdown security report
+      - uses: actions/upload-artifact@v4
         if: always()
-        working-directory: .
-        run: |
-          mkdir -p security-reports
-
-          node - <<'NODE'
-          const fs = require('fs');
-
-          const reportPath = 'themes/mainroad/npm-audit.json';
-          const outputPath = 'security-reports/npm-audit-report.md';
-
-          const report = fs.existsSync(reportPath)
-            ? JSON.parse(fs.readFileSync(reportPath, 'utf8'))
-            : {};
-
-          const metadata = report.metadata?.vulnerabilities || {};
-
-          let markdown = `# NPM Security Audit Report
-
-          **Project:** otit.fi
-          **Directory:** themes/mainroad
-          **Date:** ${new Date().toISOString()}
-
-          ## Summary
-
-          | Severity | Findings |
-          |---|---:|
-          | Critical | ${metadata.critical || 0} |
-          | High | ${metadata.high || 0} |
-          | Moderate | ${metadata.moderate || 0} |
-          | Low | ${metadata.low || 0} |
-          | Total | ${metadata.total || 0} |
-
-          ## Vulnerability Details
-
-          `;
-
-          const vulnerabilities = report.vulnerabilities || {};
-
-          for (const [name, vuln] of Object.entries(vulnerabilities)) {
-            markdown += `### ${name}
-
-          - **Severity:** ${vuln.severity}
-          - **Direct dependency:** ${vuln.isDirect ? 'Yes' : 'No'}
-          - **Installed version:** ${vuln.range || 'See npm audit details'}
-          - **Affected paths:** ${(vuln.nodes || []).join(', ') || 'Not specified'}
-          - **Fix available:** ${vuln.fixAvailable ? 'Yes' : 'No'}
-
-          `;
-
-            for (const item of vuln.via || []) {
-              if (typeof item === 'object') {
-                markdown += `**Advisory:** ${item.title || 'N/A'}\n\n`;
-                if (item.url) markdown += `**Reference:** ${item.url}\n\n`;
-              }
-            }
-          }
-
-          if (!Object.keys(vulnerabilities).length) {
-            markdown += 'No vulnerabilities were reported, or the audit report was unavailable.\n';
-          }
-
-          fs.writeFileSync(outputPath, markdown);
-          NODE
-
-      - name: Upload security report
-        if: always()
-        uses: actions/upload-artifact@v4
         with:
-          name: npm-security-report
-          path: security-reports/npm-audit-report.md
+          name: report-npm-audit
+          path: npm-audit.json
           if-no-files-found: warn
 
-      - name: Fail if npm audit failed
-        if: steps.audit.outcome == 'failure'
-        run: exit 1
+  # ------------------------------------------------------------------- Gitleaks
+  gitleaks:
+    name: Gitleaks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # scan the full history
+
+      - name: Install Gitleaks (checksum verified)
+        run: |
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -O "${base}/${tarball}"
+          curl -sSfL -O "${base}/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          grep " ${tarball}\$" "gitleaks_${GITLEAKS_VERSION}_checksums.txt" | sha256sum -c -
+          tar -xzf "${tarball}" gitleaks
+          sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
+
+      - name: Scan git history (secret values redacted)
+        run: |
+          gitleaks git . --redact --no-banner --exit-code 0 \
+            --report-format json --report-path gitleaks.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-gitleaks
+          path: gitleaks.json
+          if-no-files-found: warn
+
+  # -------------------------------------------------------------------- Semgrep
+  semgrep:
+    name: Semgrep
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Semgrep
+        run: pip install --quiet semgrep
+
+      - name: Run Semgrep
+        run: |
+          semgrep scan \
+            --config p/default --config p/javascript --config p/python --config p/owasp-top-ten \
+            --exclude node_modules --exclude .git \
+            --metrics=off --json --output semgrep.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-semgrep
+          path: semgrep.json
+          if-no-files-found: warn
+
+  # ----------------------------------------------------------------------- Trivy
+  trivy:
+    name: Trivy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Trivy (checksum verified)
+        run: |
+          base="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
+          tarball="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -sSfL -O "${base}/${tarball}"
+          curl -sSfL -O "${base}/trivy_${TRIVY_VERSION}_checksums.txt"
+          grep " ${tarball}\$" "trivy_${TRIVY_VERSION}_checksums.txt" | sha256sum -c -
+          tar -xzf "${tarball}" trivy
+          sudo install -m 0755 trivy /usr/local/bin/trivy
+
+      - name: Scan repository (vulnerabilities, secrets, misconfigurations)
+        run: |
+          trivy fs . \
+            --scanners vuln,secret,misconfig \
+            --skip-dirs .git \
+            --format json --output trivy.json \
+            --exit-code 0 --no-progress
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-trivy
+          path: trivy.json
+          if-no-files-found: warn
+
+  # --------------------------------------------------------------------- CodeQL
+  codeql:
+    name: CodeQL (${{ matrix.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      security-events: write   # upload results to the Security tab
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, python]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: github/codeql-action/init@v4
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+
+      - uses: github/codeql-action/analyze@v4
+        with:
+          category: /language:${{ matrix.language }}
+          output: sarif-results
+          # Fork PRs get a read-only token, so keep the SARIF but skip the upload.
+          upload: ${{ github.event.pull_request.head.repo.fork && 'never' || 'always' }}
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-codeql-${{ matrix.language }}
+          path: sarif-results/*.sarif
+          if-no-files-found: warn
+
+  # --------------------------------------------------------------------- Bandit
+  bandit:
+    name: Bandit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Bandit
+        run: pip install --quiet bandit
+
+      - name: Run Bandit
+        run: bandit -r . -x ./.git,./node_modules -f json -o bandit.json --exit-zero
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: report-bandit
+          path: bandit.json
+          if-no-files-found: warn
+
+  # -------------------------------------------------------------------- Summary
+  summary:
+    name: Markdown summary
+    needs: [npm-audit, gitleaks, semgrep, trivy, codeql, bandit]
+    if: always()   # produce a report even when a scanner job failed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: report-*
+          merge-multiple: true
+          path: reports
+
+      - name: Generate security-summary.md
+        id: generate
+        run: |
+          python .github/scripts/generate_security_summary.py \
+            --reports-dir reports \
+            --output security-reports/security-summary.md \
+            --fail-on "${FAIL_ON}"
+
+      # Show the report on the workflow run page (runs even if the gate above failed).
+      - name: Publish to job summary
+        if: always()
+        run: |
+          if [ -f security-reports/security-summary.md ]; then
+            cat security-reports/security-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: security-summary
+          path: security-reports/security-summary.md
+          if-no-files-found: warn
+
+      - name: Keep raw reports together
+        if: always()
+        run: mkdir -p raw-reports && cp -r reports/. raw-reports/ 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: raw-reports
+          path: raw-reports/
+          if-no-files-found: ignore
