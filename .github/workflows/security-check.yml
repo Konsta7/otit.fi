@@ -36,4 +36,84 @@ jobs:
         run: npm ci --ignore-scripts --no-audit
 
       - name: Run npm security audit
-        run: npm audit --audit-level=low
+        id: audit
+        continue-on-error: true
+        run: npm audit --json > npm-audit.json
+
+      - name: Generate Markdown security report
+        if: always()
+        working-directory: .
+        run: |
+          mkdir -p security-reports
+
+          node - <<'NODE'
+          const fs = require('fs');
+
+          const reportPath = 'themes/mainroad/npm-audit.json';
+          const outputPath = 'security-reports/npm-audit-report.md';
+
+          const report = fs.existsSync(reportPath)
+            ? JSON.parse(fs.readFileSync(reportPath, 'utf8'))
+            : {};
+
+          const metadata = report.metadata?.vulnerabilities || {};
+
+          let markdown = `# NPM Security Audit Report
+
+          **Project:** otit.fi
+          **Directory:** themes/mainroad
+          **Date:** ${new Date().toISOString()}
+
+          ## Summary
+
+          | Severity | Findings |
+          |---|---:|
+          | Critical | ${metadata.critical || 0} |
+          | High | ${metadata.high || 0} |
+          | Moderate | ${metadata.moderate || 0} |
+          | Low | ${metadata.low || 0} |
+          | Total | ${metadata.total || 0} |
+
+          ## Vulnerability Details
+
+          `;
+
+          const vulnerabilities = report.vulnerabilities || {};
+
+          for (const [name, vuln] of Object.entries(vulnerabilities)) {
+            markdown += `### ${name}
+
+          - **Severity:** ${vuln.severity}
+          - **Direct dependency:** ${vuln.isDirect ? 'Yes' : 'No'}
+          - **Installed version:** ${vuln.range || 'See npm audit details'}
+          - **Affected paths:** ${(vuln.nodes || []).join(', ') || 'Not specified'}
+          - **Fix available:** ${vuln.fixAvailable ? 'Yes' : 'No'}
+
+          `;
+
+            for (const item of vuln.via || []) {
+              if (typeof item === 'object') {
+                markdown += `**Advisory:** ${item.title || 'N/A'}\n\n`;
+                if (item.url) markdown += `**Reference:** ${item.url}\n\n`;
+              }
+            }
+          }
+
+          if (!Object.keys(vulnerabilities).length) {
+            markdown += 'No vulnerabilities were reported, or the audit report was unavailable.\n';
+          }
+
+          fs.writeFileSync(outputPath, markdown);
+          NODE
+
+      - name: Upload security report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-security-report
+          path: security-reports/npm-audit-report.md
+          if-no-files-found: warn
+
+      - name: Fail if npm audit failed
+        if: steps.audit.outcome == 'failure'
+        run: exit 1
