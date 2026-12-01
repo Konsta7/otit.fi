@@ -7,7 +7,7 @@ Made with the [Hugo static site generator](https://gohugo.io/) and a slightly mo
 Found at https://otit.fi
 
 
-## Usage
+## Usage asd 
 
 - [Install Hugo](https://gohugo.io/getting-started/installing/)
   - Tested with version v0.80.0
