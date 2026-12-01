@@ -135,7 +135,7 @@ def parse_semgrep(path):
 
 
 def parse_trivy(path):
-    report, data = start("Trivy", "Filesystem: dependencies, secrets, IaC/config", path)
+    report, data = start("Trivy", "Filesystem: dependencies, secrets", path)
     if data is None:
         return report
     for res in data.get("Results", []) or []:
@@ -209,7 +209,7 @@ def status_label(r):
         return "⚠️ No report"
     if r.status == "error":
         return "⚠️ Error"
-    return "✅ Clean" if not r.findings else "❌ Findings"
+    return "Clean" if not r.findings else "Findings"
 
 
 def render(reports, max_rows, meta):
@@ -219,7 +219,7 @@ def render(reports, max_rows, meta):
     blocking = total["CRITICAL"] + total["HIGH"]
     incomplete = [r.name for r in reports if r.status != "ok"]
 
-    out = ["# 🔒 Security Pipeline Summary", ""]
+    out = ["# Security Pipeline Summary", ""]
     for key, value in meta:
         if value:
             out.append(f"- **{key}:** {value}")
